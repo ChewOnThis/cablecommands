@@ -9,7 +9,7 @@ import net.minecraft.network.chat.Component;
 import static com.mojang.brigadier.arguments.IntegerArgumentType.*;
 import static dev.xpple.clientarguments.arguments.CComponentArgument.*;
 import static net.earthcomputer.clientcommands.command.ClientCommandHelper.*;
-import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.*;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommands.*;
 
 public class CTitleCommand {
 
@@ -20,13 +20,13 @@ public class CTitleCommand {
             .then(literal("reset")
                 .executes(ctx -> executeReset(ctx.getSource())))
             .then(literal("title")
-                .then(argument("title", textComponent(context))
+                .then(argument("title", component(context))
                     .executes(ctx -> executeTitle(ctx.getSource(), getComponent(ctx, "title")))))
             .then(literal("subtitle")
-                .then(argument("title", textComponent(context))
+                .then(argument("title", component(context))
                     .executes(ctx -> executeSubtitle(ctx.getSource(), getComponent(ctx, "title")))))
             .then(literal("actionbar")
-                .then(argument("title", textComponent(context))
+                .then(argument("title", component(context))
                     .executes(ctx -> executeActionBar(ctx.getSource(), getComponent(ctx, "title")))))
             .then(literal("times")
                 .then(argument("fadeIn", integer(0))
@@ -36,43 +36,43 @@ public class CTitleCommand {
     }
 
     private static int executeClear(FabricClientCommandSource source) {
-        source.getClient().gui.clear();
+        source.getClient().gui.hud.clearTitles();
 
         source.sendFeedback(Component.translatable("commands.ctitle.cleared"));
         return Command.SINGLE_SUCCESS;
     }
 
     private static int executeReset(FabricClientCommandSource source) {
-        source.getClient().gui.clear();
-        source.getClient().gui.resetTitleTimes();
+        source.getClient().gui.hud.clearTitles();
+        source.getClient().gui.hud.resetTitleTimes();
 
         source.sendFeedback(Component.translatable("commands.ctitle.reset"));
         return Command.SINGLE_SUCCESS;
     }
 
     private static int executeTitle(FabricClientCommandSource source, Component title) {
-        source.getClient().gui.setTitle(title);
+        source.getClient().gui.hud.setTitle(title);
 
         sendFeedback(Component.translatable("commands.ctitle.show.title"));
         return Command.SINGLE_SUCCESS;
     }
 
     private static int executeSubtitle(FabricClientCommandSource source, Component title) {
-        source.getClient().gui.setSubtitle(title);
+        source.getClient().gui.hud.setSubtitle(title);
 
         sendFeedback(Component.translatable("commands.ctitle.show.subtitle"));
         return Command.SINGLE_SUCCESS;
     }
 
     private static int executeActionBar(FabricClientCommandSource source, Component title) {
-        source.getClient().gui.setOverlayMessage(title, false);
+        source.getClient().gui.hud.setOverlayMessage(title, false);
 
         sendFeedback(Component.translatable("commands.ctitle.show.actionbar"));
         return Command.SINGLE_SUCCESS;
     }
 
     private static int executeTimes(FabricClientCommandSource source, int fadeIn, int stay, int fadeOut) {
-        source.getClient().gui.setTimes(fadeIn, stay, fadeOut);
+        source.getClient().gui.hud.setTimes(fadeIn, stay, fadeOut);
 
         sendFeedback(Component.translatable("commands.ctitle.times"));
         return Command.SINGLE_SUCCESS;

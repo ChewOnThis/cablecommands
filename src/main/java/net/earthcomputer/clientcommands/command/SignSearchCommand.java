@@ -14,14 +14,15 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.SignBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.entity.SignText;
+import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static com.mojang.brigadier.arguments.StringArgumentType.*;
 import static net.earthcomputer.clientcommands.command.arguments.RegexArgument.*;
-import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.*;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommands.*;
 
 public class SignSearchCommand {
     public static void register(CommandDispatcher<FabricClientCommandSource> dispatcher) {
@@ -30,7 +31,7 @@ public class SignSearchCommand {
                 .then(argument("query", greedyString())
                     .executes(ctx -> FindBlockCommand.findBlock(ctx, Component.translatable("commands.csignsearch.starting"), predicate(getString(ctx, "query"))))))
             .then(literal("regex")
-                .then(argument("query", greedyRegex())
+                .then(argument("query", greedyRegex(true))
                     .executes(ctx -> FindBlockCommand.findBlock(ctx, Component.translatable("commands.csignsearch.starting"), predicate(getRegex(ctx, "query")))))));
         FindBlockCommand.FLAG_KEEP_SEARCHING.addToCommand(dispatcher, csignsearch, ctx -> true);
     }
@@ -55,15 +56,14 @@ public class SignSearchCommand {
                     return false;
                 }
 
-                SignText frontText = sign.getFrontText();
-                SignText backText = sign.getBackText();
-                for (int i = 0; i < SignText.LINES; i++) {
-                    String line = frontText.getMessage(i, Minecraft.getInstance().isTextFilteringEnabled()).getString();
-                    if (linePredicate.test(line)) {
-                        return true;
-                    }
-                    line = backText.getMessage(i, Minecraft.getInstance().isTextFilteringEnabled()).getString();
-                    if (linePredicate.test(line)) {
+                boolean textFilteringEnabled = Minecraft.getInstance().isTextFilteringEnabled();
+                for (SignTextSlot textSlot : SignTextSlot.values()) {
+                    String string = sign.getText(textSlot)
+                        .getMessages(textFilteringEnabled)
+                        .stream()
+                        .map(Component::getString)
+                        .collect(Collectors.joining("\n"));
+                    if (linePredicate.test(string)) {
                         return true;
                     }
                 }
@@ -77,5 +77,4 @@ public class SignSearchCommand {
             }
         };
     }
-
 }

@@ -7,6 +7,7 @@ import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 import dev.xpple.clientarguments.arguments.CEntitySelector;
 import net.earthcomputer.clientcommands.task.LongTask;
 import net.earthcomputer.clientcommands.task.TaskManager;
+import net.earthcomputer.clientcommands.util.CComponentUtil;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -20,7 +21,7 @@ import java.util.UUID;
 
 import static dev.xpple.clientarguments.arguments.CEntityArgument.*;
 import static net.earthcomputer.clientcommands.command.ClientCommandHelper.*;
-import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.*;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommands.*;
 
 public class FindCommand {
 
@@ -36,13 +37,14 @@ public class FindCommand {
     }
 
     private static int listEntities(FabricClientCommandSource source, CEntitySelector selector) throws CommandSyntaxException {
+        ClientCommandHelper.requirePrivileges();
         boolean keepSearching = getFlag(source, FLAG_KEEP_SEARCHING);
         if (keepSearching) {
             String taskName = TaskManager.addTask("cfind", new FindTask(source, selector));
 
             source.sendFeedback(Component.translatable("commands.cfind.keepSearching.success")
                     .append(" ")
-                    .append(getCommandTextComponent("commands.client.cancel", "/ctask stop " + taskName)));
+                    .append(CComponentUtil.getCommandTextComponent("commands.client.cancel", "/ctask stop " + taskName)));
 
             return Command.SINGLE_SUCCESS;
         } else {
@@ -66,7 +68,7 @@ public class FindCommand {
         source.sendFeedback(Component.translatable(
             "commands.cfind.found",
             entity.getName(),
-            getLookCoordsTextComponent(entity.blockPosition()),
+            CComponentUtil.getLookCoordsTextComponent(entity.blockPosition()),
             distance
         ));
     }

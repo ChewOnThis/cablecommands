@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
   "id": "clientcommands",
-  "name": "Client Commands",
-  "description": "Useful client-side commands",
+  "name": "Cable Commands",
+  "description": "Clientcommands with ghost block movement tools and particle contrails",
   "version": "${version}",
-  "environment": "client",
+  "environment": "*",
   "license": "LGPL-3.0-or-later",
   "icon": "assets/clientcommands/icon.png",
   "contact": {
-    "homepage": "https://earthcomputer.net/",
-    "issues": "https://github.com/Earthcomputer/clientcommands/issues",
-    "sources": "https://github.com/Earthcomputer/clientcommands"
+    "homepage": "https://github.com/ChewOnThis/cablecommands",
+    "issues": "https://github.com/ChewOnThis/cablecommands/issues",
+    "sources": "https://github.com/ChewOnThis/cablecommands"
   },
   "authors": [
-    "Earthcomputer"
+    "Earthcomputer", "ChewOnThis"
   ],
   "contributors": [
     "cortex",
@@ -23,17 +23,24 @@
   "entrypoints": {
     "client": [
       "net.earthcomputer.clientcommands.ClientCommands"
+    ],
+    "main": [
+      "net.earthcomputer.clientcommands.server.ClientCommandsServer"
     ]
   },
   "depends": {
     "minecraft": "${mcversion}",
-    "fabricloader": ">=0.4.0",
+    "fabricloader": ">=0.18.4",
     "fabric-api": "*",
     "betterconfig": "*",
-    "clientarguments": "*"
+    "clientarguments": "*",
+    "simplewaypoints": "*"
   },
   "mixins": [
-    "mixins.clientcommands.json"
+    {
+      "config": "mixins.clientcommands.json",
+      "environment": "client"
+    }
   ],
   "accessWidener": "clientcommands.aw",
   "custom": {

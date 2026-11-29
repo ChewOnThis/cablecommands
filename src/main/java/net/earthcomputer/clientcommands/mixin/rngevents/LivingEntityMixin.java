@@ -6,13 +6,17 @@ import net.earthcomputer.clientcommands.util.CUtil;
 import net.earthcomputer.clientcommands.util.MultiVersionCompat;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.equipment.Equippable;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.FrostedIceBlock;
@@ -24,6 +28,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(LivingEntity.class)
 public abstract class LivingEntityMixin extends Entity {
@@ -37,36 +42,67 @@ public abstract class LivingEntityMixin extends Entity {
         super(entityType_1, level_1);
     }
 
+    @Inject(method = "drop", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;isClientSide()Z"))
+    private void onDrop(CallbackInfoReturnable<ItemEntity> ci) {
+        if (isThePlayer()) {
+            PlayerRandCracker.onDropItem();
+        }
+    }
+
     @Inject(method = "pushEntities", at = @At("HEAD"))
-    public void onEntityCramming(CallbackInfo ci) {
+    private void onEntityCramming(CallbackInfo ci) {
         if (isThePlayer() && level().getEntities(this, getBoundingBox(), Entity::isPushable).size() >= 24) {
-            PlayerRandCracker.onEntityCramming();
+            PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.ENTITY_CRAMMING);
         }
     }
 
     @Inject(method = "baseTick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;isAlive()Z", ordinal = 0))
-    public void onUnderwater(CallbackInfo ci) {
+    private void onUnderwater(CallbackInfo ci) {
         if (isThePlayer() && isAlive() && isEyeInFluid(FluidTags.WATER)) {
-            PlayerRandCracker.onUnderwater();
+            PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.SWIM);
         }
     }
 
     @Inject(method = "breakItem", at = @At("HEAD"))
-    public void onEquipmentBreak(ItemStack stack, CallbackInfo ci) {
+    private void onEquipmentBreak(ItemStack stack, CallbackInfo ci) {
         if (isThePlayer()) {
-            PlayerRandCracker.onEquipmentBreak();
+            if (MultiVersionCompat.INSTANCE.getProtocolVersion() <= MultiVersionCompat.V1_13_2) {
+                PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.ITEM_BREAK);
+            }
+        }
+    }
+
+    @Inject(method = "onEquipItem", at = @At("HEAD"))
+    private void onOnEquipItem(EquipmentSlot slot, ItemStack oldItem, ItemStack newItem, CallbackInfo ci) {
+        if (isThePlayer()) {
+            boolean emptySlotClickWithEmpty = newItem.isEmpty() && oldItem.isEmpty();
+            if (!emptySlotClickWithEmpty && !ItemStack.isSameItemSameComponents(oldItem, newItem) && !firstTick) {
+                Equippable equippable = newItem.get(DataComponents.EQUIPPABLE);
+                if (equippable != null && slot == equippable.slot()) {
+                    PlayerRandCracker.onEquipItem();
+                }
+            }
+        }
+    }
+
+    @Inject(method = "updateFallFlying", at = @At("HEAD"))
+    private void onUpdateFallFlying(CallbackInfo ci) {
+        if (isThePlayer()) {
+            if (MultiVersionCompat.INSTANCE.getProtocolVersion() >= MultiVersionCompat.V1_21_2) {
+                PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.FALL_FLYING);
+            }
         }
     }
 
     @Inject(method = "tickEffects", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;isInvisible()Z"))
-    public void onPotionParticles(CallbackInfo ci) {
+    private void onPotionParticles(CallbackInfo ci) {
         if (isThePlayer()) {
-            PlayerRandCracker.onPotionParticles();
+            PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.POTION);
         }
     }
 
     @Inject(method = "baseTick", at = @At("RETURN"))
-    public void testFrostWalker(CallbackInfo ci) {
+    private void testFrostWalker(CallbackInfo ci) {
         if (!isThePlayer()) {
             return;
         }
@@ -85,7 +121,7 @@ public abstract class LivingEntityMixin extends Entity {
                                 BlockState offsetState = level().getBlockState(offsetPos);
                                 if (offsetState == FrostedIceBlock.meltsInto() && level().isUnobstructed(frostedIce, offsetPos, CollisionContext.empty())) {
                                     if (level().isEmptyBlock(offsetPos.above())) {
-                                        PlayerRandCracker.onFrostWalker();
+                                        PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.FROST_WALKER);
                                     }
                                 }
                             }
@@ -104,7 +140,14 @@ public abstract class LivingEntityMixin extends Entity {
 
         boolean hasSoulSpeed = CUtil.getEnchantmentLevel(Enchantments.SOUL_SPEED, (LivingEntity) (Object) this) > 0;
         if (hasSoulSpeed && level().getBlockState(getBlockPosBelowThatAffectsMyMovement()).is(BlockTags.SOUL_SPEED_BLOCKS)) {
-            PlayerRandCracker.onSoulSpeed();
+            PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.SOUL_SPEED);
+        }
+    }
+
+    @Inject(method = "handleDamageEvent", at = @At("HEAD"))
+    private void onHandleDamageEvent(CallbackInfo ci) {
+        if (isThePlayer()) {
+            PlayerRandCracker.resetCracker(PlayerRandCracker.RNGCallType.PLAYER_HURT);
         }
     }
 

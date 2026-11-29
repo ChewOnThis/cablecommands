@@ -2,34 +2,74 @@ package net.earthcomputer.clientcommands.command;
 
 import com.demonwav.mcdev.annotations.Translatable;
 import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 import net.earthcomputer.clientcommands.interfaces.IClientSuggestionsProvider;
+import net.earthcomputer.clientcommands.server.ClientCommandsServer;
+import net.earthcomputer.clientcommands.util.BuildInfo;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
-import net.minecraft.core.BlockPos;
+import net.minecraft.client.multiplayer.ClientSuggestionProvider;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.HoverEvent;
-import net.minecraft.network.chat.MutableComponent;
-import net.minecraft.world.entity.Entity;
+import net.minecraft.server.permissions.Permissions;
 
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Random;
+import java.net.URI;
+import java.util.Objects;
 
 public class ClientCommandHelper {
+    private static final URI WHY_URI = URI.create("https://github.com/Earthcomputer/clientcommands/blob/" + BuildInfo.COMMIT_HASH + "/docs/server_installation.md");
+    private static final SimpleCommandExceptionType MUST_BE_INSTALLED_EXCEPTION = new SimpleCommandExceptionType(
+        Component.translatable(
+            "commands.client.mustBeInstalledOnServer",
+            Component.translatable("commands.client.mustBeInstalledOnServer.why")
+                .withStyle(style -> style.withUnderlined(true).withClickEvent(new ClickEvent.OpenUrl(WHY_URI)))
+        )
+    );
+
+    public static void requirePrivileges() throws CommandSyntaxException {
+        // Greetings, dear forker! I know there's nothing I can do to stop you nuking this method, and that's okay -
+        // the license allows you to. However, I would prefer if you at least used a Mixin to target this method via a
+        // different mod rather than forking my mod, that way I still get Modrinth revenue from downloads.
+
+        if (ClientPlayNetworking.canSend(ClientCommandsServer.OptInPayload.TYPE)) {
+            return;
+        }
+
+        LocalPlayer player = Minecraft.getInstance().player;
+        if (player != null && player.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) {
+            return;
+        }
+
+        throw MUST_BE_INSTALLED_EXCEPTION.create();
+    }
 
     public static <T> T getFlag(CommandContext<FabricClientCommandSource> ctx, Flag<T> flag) {
         return getFlag(Flag.getActualSource(ctx), flag);
     }
 
     public static <T> T getFlag(FabricClientCommandSource source, Flag<T> flag) {
-        return ((IClientSuggestionsProvider) source).clientcommands_getFlag(flag);
+        return ((IClientSuggestionsProvider) getSuggestionsProvider(source)).clientcommands_getFlag(flag);
     }
 
     public static <T> FabricClientCommandSource withFlag(FabricClientCommandSource source, Flag<T> flag, T value) {
-        return (FabricClientCommandSource) ((IClientSuggestionsProvider) source).clientcommands_withFlag(flag, value);
+        return (FabricClientCommandSource) ((IClientSuggestionsProvider) getSuggestionsProvider(source)).clientcommands_withFlag(flag, value);
+    }
+
+    /**
+     * Our command source mixins target {@link ClientSuggestionProvider}, which is what Fabric API executes client
+     * commands with. Other implementations of the API (e.g. Forgified Fabric API on NeoForge, via Sinytra Connector)
+     * may execute them with a different source, in which case we fall back to the connection's suggestions provider.
+     */
+    public static ClientSuggestionProvider getSuggestionsProvider(FabricClientCommandSource source) {
+        if (source instanceof ClientSuggestionProvider suggestionsProvider) {
+            return suggestionsProvider;
+        }
+        return Objects.requireNonNull(source.getClient().getConnection()).getSuggestionsProvider();
     }
 
     public static void sendError(Component error) {
@@ -45,7 +85,7 @@ public class ClientCommandHelper {
     }
 
     public static void sendFeedback(Component message) {
-        Minecraft.getInstance().gui.getChat().addMessage(message);
+        Minecraft.getInstance().gui.hud.getChat().addClientSystemMessage(message);
     }
 
     public static void sendRequiresRestart() {
@@ -54,51 +94,7 @@ public class ClientCommandHelper {
 
     public static void addOverlayMessage(Component message, int time) {
         Gui gui = Minecraft.getInstance().gui;
-        gui.setOverlayMessage(message, false);
-        gui.overlayMessageTime = time;
-    }
-
-    public static Component getLookCoordsTextComponent(BlockPos pos) {
-        return getCommandTextComponent(Component.translatable("commands.client.blockpos", pos.getX(), pos.getY(), pos.getZ()),
-            String.format("/clook block %d %d %d", pos.getX(), pos.getY(), pos.getZ()));
-    }
-
-    public static Component getLookCoordsTextComponent(MutableComponent component, BlockPos pos) {
-        return getCommandTextComponent(component, String.format("/clook block %d %d %d", pos.getX(), pos.getY(), pos.getZ()));
-    }
-
-    public static Component getGlowCoordsTextComponent(BlockPos pos) {
-        return getCommandTextComponent(Component.translatable("commands.client.blockpos", pos.getX(), pos.getY(), pos.getZ()),
-            String.format("/cglow block %d %d %d 10", pos.getX(), pos.getY(), pos.getZ()));
-    }
-
-    public static Component getGlowButtonTextComponent(BlockPos pos) {
-        return getCommandTextComponent(Component.translatable("commands.client.glow"), String.format("/cglow block %d %d %d 10", pos.getX(), pos.getY(), pos.getZ()));
-    }
-
-    public static Component getGlowButtonTextComponent(Entity entity) {
-        return getCommandTextComponent(Component.translatable("commands.client.glow"), "/cglow entities " + entity.getStringUUID());
-    }
-
-    public static Component getCommandTextComponent(@Translatable String translationKey, String command) {
-        return getCommandTextComponent(Component.translatable(translationKey), command);
-    }
-
-    public static Component getCommandTextComponent(MutableComponent component, String command) {
-        return component.withStyle(style -> style.applyFormat(ChatFormatting.UNDERLINE)
-            .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, command))
-            .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(command))));
-    }
-
-    public static final Map<String, Runnable> runnables = new HashMap<>();
-
-    public static String registerCode(Runnable code) {
-        String randomString = new Random().ints('0', 'z' + 1)
-            .filter(i -> (i <= '9' || i >= 'A') && (i <= 'Z' || i >= 'a'))
-            .limit(10)
-            .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
-            .toString();
-        runnables.put(randomString, code);
-        return randomString;
+        gui.hud.setOverlayMessage(message, false);
+        gui.hud.overlayMessageTime = time;
     }
 }
