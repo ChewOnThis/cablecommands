@@ -24,6 +24,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.pattern.BlockInWorld;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import org.jspecify.annotations.Nullable;
@@ -111,10 +112,12 @@ public class GhostBlockCommand {
     private static final int MAX_OFFSET = 128;
     private static final int MAX_TRACKED_SURF_BLOCKS = 4096;
     private static final double SUPPORT_EPSILON = 1.0E-7;
+    private static final double MAX_SUPPORT_RECOVERY = 0.125;
 
     private record Replacement(int radius, BlockState state) {}
     private record SurfBlock(BlockState originalState, BlockState placedState) {}
     private record SurfOccupant(AABB bounds, CollisionContext context) {}
+    private record SurfSupport(Entity entity, BlockPos pos, AABB surface) {}
 
     private static final class Surf {
         final Replacement replacement;
@@ -122,11 +125,17 @@ public class GhostBlockCommand {
         final LinkedHashMap<BlockPos, SurfBlock> blocks;
         @Nullable Entity anchorEntity;
         @Nullable BlockPos anchor;
+        @Nullable SurfSupport support;
 
         Surf(Replacement replacement, @Nullable Integer yLevel, @Nullable Surf previous) {
             this.replacement = replacement;
             this.yLevel = yLevel;
             this.blocks = previous == null ? new LinkedHashMap<>(16, 0.75f, true) : previous.blocks;
+            if (previous != null) {
+                this.anchorEntity = previous.anchorEntity;
+                this.anchor = previous.anchor;
+                this.support = previous.support;
+            }
         }
     }
 
@@ -139,7 +148,8 @@ public class GhostBlockCommand {
     private static boolean runway;
 
     static {
-        ClientTickEvents.END_CLIENT_TICK.register(GhostBlockCommand::onTick);
+        ClientTickEvents.START_CLIENT_TICK.register(client -> onTick(client, true));
+        ClientTickEvents.END_CLIENT_TICK.register(client -> onTick(client, false));
         ClientLevelEvents.UNLOAD_LEVEL.register(_ -> reset());
         ClientConnectionEvents.DISCONNECT.register(GhostBlockCommand::reset);
     }
@@ -220,8 +230,43 @@ public class GhostBlockCommand {
         activeLevel = null;
     }
 
-    private static void onTick(Minecraft client) {
-        if (activeLevel == null) {
+    public static void onServerBlockUpdate(ClientLevel level, BlockPos pos) {
+        Surf activeSurf = surf;
+        if (activeLevel != level || activeSurf == null || activeSurf.anchor == null) {
+            return;
+        }
+        BlockPos center = activeSurf.anchor;
+        int dx = pos.getX() - center.getX();
+        int dz = pos.getZ() - center.getZ();
+        int radius = activeSurf.replacement.radius;
+        if (pos.getY() == center.getY() && Math.abs(dx) <= radius && Math.abs(dz) <= radius
+            && dx * dx + dz * dz <= radius * radius && !level.getBlockState(pos).equals(activeSurf.replacement.state)) {
+            refreshSurfAfterServerUpdate(level);
+        }
+    }
+
+    public static void onServerChunkLoad(ClientLevel level, ChunkPos chunk) {
+        Surf activeSurf = surf;
+        if (activeLevel != level || activeSurf == null || activeSurf.anchor == null) {
+            return;
+        }
+        BlockPos center = activeSurf.anchor;
+        int radius = activeSurf.replacement.radius;
+        if (chunk.getMaxBlockX() >= center.getX() - radius && chunk.getMinBlockX() <= center.getX() + radius
+            && chunk.getMaxBlockZ() >= center.getZ() - radius && chunk.getMinBlockZ() <= center.getZ() + radius) {
+            refreshSurfAfterServerUpdate(level);
+        }
+    }
+
+    private static void refreshSurfAfterServerUpdate(ClientLevel level) {
+        Minecraft client = Minecraft.getInstance();
+        if (client.isSameThread() && client.level == level) {
+            onTick(client, true);
+        }
+    }
+
+    private static void onTick(Minecraft client, boolean beforeMovement) {
+        if (activeLevel == null || (beforeMovement && surf == null)) {
             return;
         }
         ClientLevel level = client.level;
@@ -236,17 +281,21 @@ public class GhostBlockCommand {
             ClientCommandHelper.sendError(ComponentUtils.fromMessage(e.getRawMessage()));
             return;
         }
-        BlockPos footing = footing(client.player);
-        if (circle != null) {
-            replaceSphere(level, footing, circle, true);
-        }
         if (surf != null) {
             Entity root = client.player.getRootVehicle();
+            recoverSurfContact(level, surf, root);
             List<SurfOccupant> occupants = root.getSelfAndPassengers()
                 .map(entity -> new SurfOccupant(entity.getBoundingBox().deflate(SUPPORT_EPSILON), CollisionContext.of(entity)))
                 .toList();
             clearIntersectingSurfBlocks(level, surf, occupants);
-            replaceSurfDisk(level, surfCenter(surf, root), surf, occupants);
+            replaceSurfDisk(level, surfCenter(level, surf, root), surf, occupants, root);
+        }
+        if (beforeMovement) {
+            return;
+        }
+        BlockPos footing = footing(client.player);
+        if (circle != null) {
+            replaceSphere(level, footing, circle, true);
         }
         if (contrail != null) {
             double yaw = Math.toRadians(client.player.getYRot());
@@ -265,7 +314,7 @@ public class GhostBlockCommand {
         return new BlockPos(mount.getBlockX(), Mth.floor(mount.getBoundingBox().minY + SUPPORT_EPSILON) - 1, mount.getBlockZ());
     }
 
-    private static BlockPos surfCenter(Surf activeSurf, Entity root) {
+    private static BlockPos surfCenter(ClientLevel level, Surf activeSurf, Entity root) {
         BlockPos support = footing(root);
         BlockPos previous = activeSurf.anchor;
         int x = support.getX();
@@ -281,8 +330,56 @@ public class GhostBlockCommand {
             }
         }
         activeSurf.anchorEntity = root;
-        activeSurf.anchor = new BlockPos(x, activeSurf.yLevel == null ? support.getY() : activeSurf.yLevel, z);
+        int y = activeSurf.yLevel == null ? automaticSurfY(level, activeSurf.replacement.state, root, x, z) : activeSurf.yLevel;
+        activeSurf.anchor = new BlockPos(x, y, z);
         return activeSurf.anchor;
+    }
+
+    private static int automaticSurfY(ClientLevel level, BlockState state, Entity root, int x, int z) {
+        AABB feet = root.getBoundingBox();
+        BlockPos probe = new BlockPos(x, Mth.floor(feet.minY + SUPPORT_EPSILON) - 1, z);
+        double collisionHeight = Double.NEGATIVE_INFINITY;
+        for (AABB shape : state.getCollisionShape(level, probe, CollisionContext.of(root)).toAabbs()) {
+            if (shape.maxX + x > feet.minX + SUPPORT_EPSILON && shape.minX + x < feet.maxX - SUPPORT_EPSILON
+                && shape.maxZ + z > feet.minZ + SUPPORT_EPSILON && shape.minZ + z < feet.maxZ - SUPPORT_EPSILON) {
+                collisionHeight = Math.max(collisionHeight, shape.maxY);
+            }
+        }
+        // Empty shapes keep the existing fluid placement; partial blocks use their real support height.
+        if (!Double.isFinite(collisionHeight)) {
+            collisionHeight = 1;
+        }
+        return Mth.floor(feet.minY - collisionHeight + SUPPORT_EPSILON);
+    }
+
+    private static void recoverSurfContact(ClientLevel level, Surf activeSurf, Entity root) {
+        SurfSupport support = activeSurf.support;
+        if (support == null || support.entity != root || !isLoaded(level, support.pos)) {
+            return;
+        }
+        AABB body = root.getBoundingBox();
+        AABB surface = support.surface;
+        double rise = surface.maxY - body.minY;
+        if (rise <= SUPPORT_EPSILON || rise > MAX_SUPPORT_RECOVERY
+            || body.maxX <= surface.minX + SUPPORT_EPSILON || body.minX >= surface.maxX - SUPPORT_EPSILON
+            || body.maxZ <= surface.minZ + SUPPORT_EPSILON || body.minZ >= surface.maxZ - SUPPORT_EPSILON) {
+            return;
+        }
+        List<Entity> occupants = root.getSelfAndPassengers().toList();
+        for (Entity occupant : occupants) {
+            AABB recovered = occupant.getBoundingBox().move(0, rise, 0).deflate(SUPPORT_EPSILON);
+            if (level.getBlockCollisions(occupant, recovered).iterator().hasNext()) {
+                return;
+            }
+        }
+        // A missing packet-refreshed floor or tiny settling movement must not lower the whole platform row.
+        for (Entity occupant : occupants) {
+            occupant.setPos(occupant.getX(), occupant.getY() + rise, occupant.getZ());
+        }
+        if (root.getDeltaMovement().y <= 0) {
+            root.setDeltaMovement(root.getDeltaMovement().multiply(1, 0, 1));
+            root.setOnGround(true);
+        }
     }
 
     private static void replaceSphere(ClientLevel level, BlockPos center, Replacement replacement, boolean surfaceOnly) {
@@ -302,9 +399,10 @@ public class GhostBlockCommand {
         }
     }
 
-    private static void replaceSurfDisk(ClientLevel level, BlockPos center, Surf activeSurf, List<SurfOccupant> occupants) {
+    private static void replaceSurfDisk(ClientLevel level, BlockPos center, Surf activeSurf, List<SurfOccupant> occupants, Entity root) {
         int radius = activeSurf.replacement.radius;
         BlockState state = activeSurf.replacement.state;
+        activeSurf.support = null;
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dz = -radius; dz <= radius; dz++) {
                 if (dx * dx + dz * dz <= radius * radius) {
@@ -314,18 +412,32 @@ public class GhostBlockCommand {
                     }
                     BlockState current = level.getBlockState(pos);
                     SurfBlock previous = activeSurf.blocks.get(pos);
-                    if (current.equals(state)) {
-                        continue;
-                    }
-                    BlockState original = previous != null && current.equals(previous.placedState) ? previous.originalState : current;
-                    if (level.setBlock(pos, state, 18)) {
+                    if (!current.equals(state)) {
+                        BlockState original = previous != null && current.equals(previous.placedState) ? previous.originalState : current;
+                        if (!level.setBlock(pos, state, 18)) {
+                            continue;
+                        }
                         activeSurf.blocks.put(pos, new SurfBlock(original, state));
                         // Bound memory while retaining recent trail blocks for collision recovery.
                         if (activeSurf.blocks.size() > MAX_TRACKED_SURF_BLOCKS) {
                             activeSurf.blocks.pollFirstEntry();
                         }
                     }
+                    rememberSurfSupport(level, activeSurf, root, pos, state);
                 }
+            }
+        }
+    }
+
+    private static void rememberSurfSupport(ClientLevel level, Surf activeSurf, Entity root, BlockPos pos, BlockState state) {
+        AABB feet = root.getBoundingBox();
+        for (AABB shape : state.getCollisionShape(level, pos, CollisionContext.of(root)).toAabbs()) {
+            AABB surface = shape.move(pos.getX(), pos.getY(), pos.getZ());
+            if (surface.maxY <= feet.minY + SUPPORT_EPSILON
+                && surface.maxX > feet.minX + SUPPORT_EPSILON && surface.minX < feet.maxX - SUPPORT_EPSILON
+                && surface.maxZ > feet.minZ + SUPPORT_EPSILON && surface.minZ < feet.maxZ - SUPPORT_EPSILON
+                && (activeSurf.support == null || surface.maxY > activeSurf.support.surface.maxY)) {
+                activeSurf.support = new SurfSupport(root, pos, surface);
             }
         }
     }

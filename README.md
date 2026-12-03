@@ -28,11 +28,17 @@ Square brackets below indicate optional arguments; angle brackets indicate requi
 
 Positive contrail distance means behind you; negative distance means in front. Ghost modes and particle trails are cleared when you leave or change worlds. Stopping a ghost mode stops future placement; blocks already placed remain client-side until the server refreshes them or you reload the world.
 
+Hotkeys copied from the original fork may use negative distances for rear trails. Change those distance values to positive; height and spread values keep their existing signs.
+
 Ghost diameters accept 1–33 (radius is diameter / 2 rounded down); block trail distance and height accept -128–128. Particle trails support up to 4 definitions per command, 32 active trails, and 4096 particles per tick, with counts from 0–256.
 
 ### Surf and surface coverage
 
 `/cghostblock surf 1 minecraft:blue_ice` follows your feet, including when riding a boat. It continues rising beneath you during consecutive jumps and while sprinting, without placing solid blocks through you or your passengers. At block corners, a one-block platform keeps its current cell until your feet leave it. Non-colliding trails remain behind; recent surf blocks that overlap you after movement are restored to their previous state. Supplying a Y level locks its height; running surf again without a Y level resumes following your feet. Unsafe solid placements at a fixed height are skipped; water and other empty collision shapes remain usable.
+
+Surf refreshes support before and after movement physics. Small settling movements onto a previously created platform recover to its surface when there is room above, instead of deleting the floor and moving it down a row. Reissuing surf preserves that contact, and partial blocks such as slabs use their actual collision height. Larger drops still follow your feet, and jumps can keep raising the platform.
+
+Server block corrections and chunk refreshes immediately restore the active surf footprint after their updates finish, so a client-only platform does not disappear between movement ticks.
 
 Circle mode replaces only exposed terrain, including terrain below non-colliding plants and torches. It preserves partial shapes, transparent structures, fluids, and block entities. Category and collision checks cover newer and modded stairs, slabs, doors, trapdoors, fences, gates, walls, panes, crops, and plants without maintaining a list of individual variants.
 

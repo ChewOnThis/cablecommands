@@ -76,6 +76,7 @@
     "commands.fps.FramerateLimitTrackerMixin",
     "commands.fps.MinecraftMixin",
     "commands.generic.CommandSuggestionsMixin",
+    "commands.ghostblock.ClientLevelMixin",
     "commands.glow.LivingEntityRenderStateMixin",
     "commands.relog.ClientHandshakePacketListenerImplMixin",
     "commands.render.LevelExtractorMixin",
