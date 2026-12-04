@@ -1,5 +1,6 @@
 package net.earthcomputer.clientcommands.gametest;
 
+import it.unimi.dsi.fastutil.shorts.ShortOpenHashSet;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -9,9 +10,16 @@ import net.minecraft.client.particle.Particle;
 import net.minecraft.client.particle.ParticleEngine;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.SectionPos;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.vehicle.boat.Boat;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -24,9 +32,11 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
+import java.util.Set;
 
 import static net.earthcomputer.clientcommands.gametest.ClientCommandsClientGameTest.*;
 
@@ -34,6 +44,206 @@ import static net.earthcomputer.clientcommands.gametest.ClientCommandsClientGame
 final class CustomCommandTests {
     private static final int AIRBORNE_FEET_Y = 80;
     private static final BlockPos AIRBORNE_SUPPORT = new BlockPos(0, AIRBORNE_FEET_Y - 1, 0);
+
+    @TestCase
+    private static void testSurfSurvives600IdleTicksWithRepeatedPacketCorrections(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            for (int cycle = 0; cycle < 20; cycle++) {
+                sendBlockCorrections(singleplayerContext, AIRBORNE_SUPPORT);
+                sendSectionCorrections(singleplayerContext, AIRBORNE_SUPPORT);
+                if (cycle % 4 == 0) {
+                    sendChunkCorrections(singleplayerContext, AIRBORNE_SUPPORT);
+                }
+                if (cycle % 5 == 0) {
+                    teleport(singleplayerContext, new Vec3(0.5, AIRBORNE_FEET_Y - 0.01, 0.5));
+                    singleplayerContext.getConnection().waitForClientboundPackets();
+                }
+                for (int sample = 0; sample < 6; sample++) {
+                    context.waitTicks(5);
+                    assertAirborneSurfStable(context);
+                }
+            }
+        }));
+    }
+
+    @TestCase
+    private static void testSurfRecoversCrossCellCorrectionButAllowsLargeDownwardTeleport(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            teleport(singleplayerContext, new Vec3(1.5, AIRBORNE_FEET_Y - 0.3, 0.5));
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.waitTicks(5);
+            double recovered = context.computeOnClient(client -> Objects.requireNonNull(client.player).getBoundingBox().minY);
+            assertTrue(Math.abs(recovered - AIRBORNE_FEET_Y) < 1.0E-4,
+                () -> "A medium server correction across the old support cell lowered surf: " + recovered);
+            assertClientBlock(context, new BlockPos(1, AIRBORNE_FEET_Y - 1, 0), Blocks.BLUE_ICE);
+
+            teleport(singleplayerContext, new Vec3(2.5, AIRBORNE_FEET_Y - 3.5, 0.5));
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.waitTicks(20);
+            double relocated = context.computeOnClient(client -> Objects.requireNonNull(client.player).getBoundingBox().minY);
+            assertTrue(Math.abs(relocated - (AIRBORNE_FEET_Y - 4)) < 1.0E-4,
+                () -> "A deliberate downward teleport was pulled back to the old surf plane: " + relocated);
+            assertClientBlock(context, new BlockPos(2, AIRBORNE_FEET_Y - 5, 0), Blocks.BLUE_ICE);
+        }));
+    }
+
+    @TestCase
+    private static void testManualGhostsAndOldSurfTrailSurviveSectionAndChunkReplacement(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            BlockPos manual = new BlockPos(-2, AIRBORNE_FEET_Y + 2, 0);
+            BlockPos fillFirst = manual.east();
+            BlockPos fillSecond = fillFirst.east();
+            runClientCommand(context, "cghostblock set -2 82 0 minecraft:gold_block");
+            runClientCommand(context, "cghostblock fill -1 82 0 0 82 0 minecraft:blue_ice");
+            teleport(singleplayerContext, new Vec3(2.5, AIRBORNE_FEET_Y, 0.5));
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.waitTicks(3);
+            assertClientBlock(context, new BlockPos(2, AIRBORNE_FEET_Y - 1, 0), Blocks.BLUE_ICE);
+
+            sendBiomeCorrections(singleplayerContext, manual, fillSecond);
+            sendBlockCorrections(singleplayerContext, manual, fillFirst, fillSecond, AIRBORNE_SUPPORT);
+            sendSectionCorrections(singleplayerContext, manual, fillFirst, fillSecond, AIRBORNE_SUPPORT);
+            sendChunkCorrections(singleplayerContext, manual, fillSecond);
+            context.waitTicks(3);
+            assertClientBlock(context, manual, Blocks.GOLD_BLOCK);
+            assertClientBlock(context, fillFirst, Blocks.BLUE_ICE);
+            assertClientBlock(context, fillSecond, Blocks.BLUE_ICE);
+            assertClientBlock(context, AIRBORNE_SUPPORT, Blocks.BLUE_ICE);
+
+            // Different authoritative states update the undo target while the requested overlay remains visible.
+            setBlock(singleplayerContext, manual, Blocks.STONE);
+            setBlock(singleplayerContext, fillFirst, Blocks.STONE);
+            setBlock(singleplayerContext, AIRBORNE_SUPPORT, Blocks.STONE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            assertClientBlock(context, manual, Blocks.GOLD_BLOCK);
+            assertClientBlock(context, fillFirst, Blocks.BLUE_ICE);
+            assertClientBlock(context, AIRBORNE_SUPPORT, Blocks.BLUE_ICE);
+            context.runOnClient(client -> {
+                rightClickBlock(client, manual);
+                rightClickBlock(client, fillFirst);
+                rightClickBlock(client, fillSecond);
+                rightClickBlock(client, AIRBORNE_SUPPORT);
+            });
+            assertClientBlock(context, manual, Blocks.STONE);
+            assertClientBlock(context, fillFirst, Blocks.STONE);
+            assertClientBlock(context, fillSecond, Blocks.AIR);
+            assertClientBlock(context, AIRBORNE_SUPPORT, Blocks.STONE);
+
+            // A persistent old overlay must not return through the player when a refreshed chunk arrives after a teleport.
+            BlockPos head = AIRBORNE_SUPPORT.above(2);
+            runClientCommand(context, "cghostblock set 0 81 0 minecraft:gold_block");
+            runClientCommand(context, "cghostblock surf 1 minecraft:blue_ice");
+            teleport(singleplayerContext, new Vec3(0.5, AIRBORNE_FEET_Y, 0.5));
+            sendChunkCorrections(singleplayerContext, head);
+            context.waitTicks(5);
+            assertAirborneSurfStable(context);
+            assertClientBlock(context, head, Blocks.AIR);
+            teleport(singleplayerContext, new Vec3(2.5, AIRBORNE_FEET_Y, 0.5));
+            sendBlockCorrections(singleplayerContext, head);
+            assertClientBlock(context, head, Blocks.GOLD_BLOCK);
+            context.runOnClient(client -> rightClickBlock(client, head));
+            assertClientBlock(context, head, Blocks.AIR);
+        }));
+    }
+
+    @TestCase
+    private static void testLiveServerBoatDrivesAndTurnsAcrossGhostIceWithoutDescending(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            Boat serverBoat = summon(singleplayerContext, EntityTypes.OAK_BOAT, new Vec3(0.5, AIRBORNE_FEET_Y, 0.5));
+            int boatId = serverBoat.getId();
+            Set<ChunkPos> visited = new HashSet<>();
+            visited.add(ChunkPos.ZERO);
+            double[] motion = {AIRBORNE_FEET_Y, AIRBORNE_FEET_Y, 0, 0, 0};
+            Vec3[] previousPosition = {new Vec3(0.5, AIRBORNE_FEET_Y, 0.5)};
+            try {
+                singleplayerContext.getServer().runOnServer(_ -> {
+                    serverBoat.setNoGravity(true);
+                    serverBoat.setPos(0.5, AIRBORNE_FEET_Y, 0.5);
+                    serverBoat.setDeltaMovement(0, 0, 0);
+                    var player = singleplayerContext.getConnection().getServerPlayer();
+                    assertTrue(player.startRiding(serverBoat, true, true), () -> "Server player failed to mount the live boat");
+                    serverBoat.positionRider(player);
+                });
+                singleplayerContext.getConnection().waitForClientboundPackets();
+                context.waitFor(client -> client.player != null && client.player.getVehicle() != null && client.player.getVehicle().getId() == boatId, 60);
+                // Only the spawn/mount handshake is gravity-free. The actual drive uses normal boat physics on both sides.
+                singleplayerContext.getServer().runOnServer(_ -> serverBoat.setNoGravity(false));
+                singleplayerContext.getConnection().waitForClientboundPackets();
+                context.runOnClient(client -> {
+                    var player = Objects.requireNonNull(client.player);
+                    var boat = (Boat) Objects.requireNonNull(Objects.requireNonNull(client.level).getEntity(boatId));
+                    boat.setNoGravity(false);
+                    boat.setPos(0.5, AIRBORNE_FEET_Y, 0.5);
+                    boat.setDeltaMovement(0, 0, 0);
+                    boat.setYRot(0);
+                    player.setYRot(0);
+                    boat.positionRider(player);
+                    assertTrue(boat.isLocalInstanceAuthoritative() && boat.getControllingPassenger() == player,
+                        () -> "The live boat is not locally controlled by the player");
+                    assertTrue(!boat.isNoGravity(), () -> "The drive fixture disabled boat gravity");
+                    tickSurfStart(client);
+                    tickSurf(client);
+                });
+                singleplayerContext.getConnection().waitForServerboundPackets();
+                context.getInput().holdKey(options -> options.keyUp);
+                for (int step = 0; step < 80; step++) {
+                    if (step == 30) {
+                        context.getInput().holdKey(options -> options.keyRight);
+                    } else if (step == 45) {
+                        context.getInput().releaseKey(options -> options.keyRight);
+                    }
+                    context.waitTick();
+                    int observedStep = step;
+                    context.runOnClient(client -> {
+                        var player = Objects.requireNonNull(client.player);
+                        var boat = (Boat) Objects.requireNonNull(Objects.requireNonNull(client.level).getEntity(boatId));
+                        assertTrue(player.getRootVehicle() == boat, () -> "The live boat fixture lost its mounted player");
+                        double hullY = boat.getBoundingBox().minY;
+                        motion[0] = Math.min(motion[0], hullY);
+                        motion[1] = Math.max(motion[1], hullY);
+                        Vec3 position = boat.position();
+                        motion[2] += Math.hypot(position.x - previousPosition[0].x, position.z - previousPosition[0].z);
+                        previousPosition[0] = position;
+                        Vec3 velocity = boat.getDeltaMovement();
+                        motion[3] = Math.max(motion[3], Math.hypot(velocity.x, velocity.z));
+                        motion[4] = Math.max(motion[4], Math.abs(Math.IEEEremainder(boat.getYRot(), 360)));
+                        visited.add(ChunkPos.containing(boat.blockPosition()));
+                        assertTrue(Math.abs(hullY - AIRBORNE_FEET_Y) < 1.0E-4,
+                            () -> "Driven boat lost its support plane at tick " + observedStep + ": hull=" + hullY + ", position=" + position + ", velocity=" + velocity);
+                        assertBoatHasIceSupport(client, boat);
+                        assertGhostClearsRiders(client, boat, Blocks.BLUE_ICE);
+                    });
+                }
+                assertTrue(motion[2] > 16, () -> "Boat drive did not traverse multiple support cells: distance=" + motion[2]);
+                assertTrue(motion[3] > 0.4, () -> "Boat drive never reached meaningful ice speed: " + motion[3]);
+                assertTrue(motion[4] > 10, () -> "Boat steering input did not produce a meaningful turn: " + motion[4]);
+                context.getInput().releaseKey(options -> options.keyUp);
+                context.getInput().releaseKey(options -> options.keyRight);
+                context.waitTicks(20);
+                context.runOnClient(client -> {
+                    var boat = (Boat) Objects.requireNonNull(Objects.requireNonNull(client.level).getEntity(boatId));
+                    assertTrue(Math.abs(boat.getBoundingBox().minY - AIRBORNE_FEET_Y) < 1.0E-4,
+                        () -> "Boat lost support while coasting after its driven turn");
+                });
+            } finally {
+                context.getInput().releaseKey(options -> options.keyUp);
+                context.getInput().releaseKey(options -> options.keyRight);
+                singleplayerContext.getServer().runOnServer(_ -> {
+                    var player = singleplayerContext.getConnection().getServerPlayer();
+                    player.stopRiding();
+                    serverBoat.discard();
+                    teleport(player.level(), player, Vec3.atBottomCenterOf(SPAWN_POS), 0, 0);
+                });
+                singleplayerContext.getConnection().waitForClientboundPackets();
+                context.runOnClient(client -> {
+                    Objects.requireNonNull(client.player).stopRiding();
+                    // The drive can leave trails beyond the small airborne fixture; end their session before restoring visited chunks.
+                    ClientLevelEvents.UNLOAD_LEVEL.invoker().onUnloadLevel(false);
+                });
+                sendChunkCorrections(singleplayerContext, visited.stream().map(chunk -> chunk.getMiddleBlockPosition(AIRBORNE_FEET_Y)).toArray(BlockPos[]::new));
+            }
+        }));
+    }
 
     @TestCase
     private static void testRapidFixedHeightDescentAbortKeepsLastSuccessfulRow(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
@@ -1009,6 +1219,76 @@ final class CustomCommandTests {
         context.runOnClient(client -> assertGhostClearsRiders(client, Objects.requireNonNull(client.player), Blocks.OAK_SLAB));
     }
 
+    private static void sendBlockCorrections(TestSingleplayerContext singleplayerContext, BlockPos... positions) {
+        singleplayerContext.getServer().runOnServer(_ -> {
+            var level = singleplayerContext.getConnection().getServerLevel();
+            var player = singleplayerContext.getConnection().getServerPlayer();
+            for (BlockPos pos : positions) {
+                player.connection.send(new ClientboundBlockUpdatePacket(level, pos));
+            }
+        });
+        singleplayerContext.getConnection().waitForClientboundPackets();
+    }
+
+    private static void assertBoatHasIceSupport(Minecraft client, Boat boat) {
+        var bounds = boat.getBoundingBox();
+        var level = Objects.requireNonNull(client.level);
+        boolean supported = false;
+        for (int x = (int) Math.floor(bounds.minX); x <= (int) Math.floor(bounds.maxX); x++) {
+            for (int z = (int) Math.floor(bounds.minZ); z <= (int) Math.floor(bounds.maxZ); z++) {
+                if (x + 1 > bounds.minX + 1.0E-7 && x < bounds.maxX - 1.0E-7
+                    && z + 1 > bounds.minZ + 1.0E-7 && z < bounds.maxZ - 1.0E-7) {
+                    BlockPos support = new BlockPos(x, AIRBORNE_FEET_Y - 1, z);
+                    assertTrue(level.getBlockState(support).is(Blocks.BLUE_ICE), () -> "Mixed terrain beneath the boat hull at " + support);
+                    supported = true;
+                }
+            }
+        }
+        assertTrue(supported, () -> "The live boat has no ghost ice beneath its physical hull");
+    }
+
+    private static void sendBiomeCorrections(TestSingleplayerContext singleplayerContext, BlockPos... positions) {
+        singleplayerContext.getServer().runOnServer(_ -> {
+            var level = singleplayerContext.getConnection().getServerLevel();
+            Set<ChunkPos> chunks = new HashSet<>();
+            for (BlockPos pos : positions) {
+                chunks.add(ChunkPos.containing(pos));
+            }
+            var packet = ClientboundChunksBiomesPacket.forChunks(chunks.stream().map(chunk -> level.getChunk(chunk.x(), chunk.z())).toList());
+            singleplayerContext.getConnection().getServerPlayer().connection.send(packet);
+        });
+        singleplayerContext.getConnection().waitForClientboundPackets();
+    }
+
+    private static void sendSectionCorrections(TestSingleplayerContext singleplayerContext, BlockPos... positions) {
+        singleplayerContext.getServer().runOnServer(_ -> {
+            var level = singleplayerContext.getConnection().getServerLevel();
+            var player = singleplayerContext.getConnection().getServerPlayer();
+            Map<SectionPos, ShortOpenHashSet> sections = new HashMap<>();
+            for (BlockPos pos : positions) {
+                sections.computeIfAbsent(SectionPos.of(pos), _ -> new ShortOpenHashSet()).add(SectionPos.sectionRelativePos(pos));
+            }
+            sections.forEach((section, changes) -> player.connection.send(new ClientboundSectionBlocksUpdatePacket(section, changes,
+                level.getChunk(section.x(), section.z()).getSection(level.getSectionIndex(section.minBlockY())))));
+        });
+        singleplayerContext.getConnection().waitForClientboundPackets();
+    }
+
+    private static void sendChunkCorrections(TestSingleplayerContext singleplayerContext, BlockPos... positions) {
+        singleplayerContext.getServer().runOnServer(_ -> {
+            var level = singleplayerContext.getConnection().getServerLevel();
+            var player = singleplayerContext.getConnection().getServerPlayer();
+            Set<ChunkPos> chunks = new HashSet<>();
+            for (BlockPos pos : positions) {
+                chunks.add(ChunkPos.containing(pos));
+            }
+            for (ChunkPos chunk : chunks) {
+                player.connection.send(new ClientboundLevelChunkWithLightPacket(level.getChunk(chunk.x(), chunk.z()), level.getLightEngine(), null, null));
+            }
+        });
+        singleplayerContext.getConnection().waitForClientboundPackets();
+    }
+
     private static void withAirborneSurf(ClientGameTestContext context, TestSingleplayerContext singleplayerContext, Runnable action) {
         withSurfAtHeight(context, singleplayerContext, AIRBORNE_FEET_Y, action);
     }
@@ -1016,7 +1296,7 @@ final class CustomCommandTests {
     private static void withSurfAtHeight(ClientGameTestContext context, TestSingleplayerContext singleplayerContext, int feetY, Runnable action) {
         Map<BlockPos, BlockState> original = singleplayerContext.getServer().computeOnServer(_ -> {
             Map<BlockPos, BlockState> states = new HashMap<>();
-            for (BlockPos pos : BlockPos.betweenClosed(new BlockPos(-2, feetY - 3, -2), new BlockPos(2, feetY + 4, 2))) {
+            for (BlockPos pos : BlockPos.betweenClosed(new BlockPos(-2, feetY - 8, -2), new BlockPos(2, feetY + 4, 2))) {
                 states.put(pos.immutable(), singleplayerContext.getConnection().getServerLevel().getBlockState(pos));
             }
             return states;
@@ -1037,6 +1317,8 @@ final class CustomCommandTests {
             action.run();
         } finally {
             runClientCommand(context, "cghostblock stop");
+            // Persistent overlay intent belongs to a world session; each fixture restores a fresh session.
+            context.runOnClient(_ -> ClientLevelEvents.UNLOAD_LEVEL.invoker().onUnloadLevel(false));
             singleplayerContext.getServer().runOnServer(_ -> original.forEach((pos, state) ->
                 singleplayerContext.getConnection().getServerLevel().setBlock(pos, state, 18)));
             teleport(singleplayerContext, Vec3.atBottomCenterOf(SPAWN_POS));
@@ -1062,6 +1344,7 @@ final class CustomCommandTests {
             action.run();
         } finally {
             runClientCommand(context, "cghostblock stop");
+            context.runOnClient(_ -> ClientLevelEvents.UNLOAD_LEVEL.invoker().onUnloadLevel(false));
             context.runOnClient(client -> original.forEach((pos, state) -> Objects.requireNonNull(client.level).setBlock(pos, state, 18)));
         }
     }
