@@ -15,12 +15,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class ClientLevelMixin {
     @Inject(method = "setServerVerifiedBlockState", at = @At("RETURN"))
     private void afterServerBlockUpdate(BlockPos pos, BlockState state, int flags, CallbackInfo ci) {
-        GhostBlockCommand.onServerBlockUpdate((ClientLevel) (Object) this, pos);
+        GhostBlockCommand.onServerBlockUpdate((ClientLevel) (Object) this, pos, state);
     }
 
     @Inject(method = "syncBlockState", at = @At("RETURN"))
     private void afterPredictionSync(BlockPos pos, BlockState state, Vec3 playerPos, CallbackInfo ci) {
-        GhostBlockCommand.onServerBlockUpdate((ClientLevel) (Object) this, pos);
+        GhostBlockCommand.onServerBlockUpdate((ClientLevel) (Object) this, pos, state);
     }
 
     @Inject(method = "onChunkLoaded", at = @At("RETURN"))

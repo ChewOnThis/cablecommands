@@ -3,16 +3,23 @@ package net.earthcomputer.clientcommands.gametest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.earthcomputer.clientcommands.event.ClientLevelEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.Particle;
 import net.minecraft.client.particle.ParticleEngine;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.AttachFace;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.Collections;
@@ -27,6 +34,423 @@ import static net.earthcomputer.clientcommands.gametest.ClientCommandsClientGame
 final class CustomCommandTests {
     private static final int AIRBORNE_FEET_Y = 80;
     private static final BlockPos AIRBORNE_SUPPORT = new BlockPos(0, AIRBORNE_FEET_Y - 1, 0);
+
+    @TestCase
+    private static void testRapidFixedHeightDescentAbortKeepsLastSuccessfulRow(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withSurfAtHeight(context, singleplayerContext, 65, () -> {
+            BlockPos initialSupport = new BlockPos(0, 64, 0);
+            BlockPos firstCatch = initialSupport.below();
+            setBlock(singleplayerContext, firstCatch, Blocks.STONE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                var level = Objects.requireNonNull(client.level);
+                player.setPos(0.5, 65, 0.5);
+                player.setDeltaMovement(0, 0, 0);
+                player.connection.sendCommand("cghostblock surf 1 minecraft:blue_ice 64");
+                tickSurfStart(client);
+                tickSurf(client);
+                rightClickBlock(client, initialSupport);
+                assertTrue(level.getBlockState(firstCatch).is(Blocks.BLUE_ICE), () -> "First fixed-Y click did not overlay its stone catch floor");
+                assertTrue(Math.abs(player.getBoundingBox().minY - 65) < 1.0E-7, () -> "Rapid-click fixture already completed its first descent");
+
+                // Click the catch floor before physics completes the first descent. Real stone must abort only this second step.
+                rightClickBlock(client, firstCatch);
+                assertTrue(level.getBlockState(firstCatch).is(Blocks.STONE), () -> "Second rapid click did not restore the catch floor's real stone");
+            });
+            context.waitTicks(20);
+            double feet = context.computeOnClient(client -> Objects.requireNonNull(client.player).getBoundingBox().minY);
+            assertTrue(Math.abs(feet - 64) < 1.0E-5, () -> "Rapid descent abort did not retain the first successful landing height: " + feet);
+
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                var level = Objects.requireNonNull(client.level);
+                // A later jump releases deletion masks, making the retained fixed-Y observable without private state inspection.
+                player.setPos(0.5, 65.05, 0.5);
+                player.setDeltaMovement(0, 0.1, 0);
+                player.setOnGround(false);
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(level.getBlockState(firstCatch).is(Blocks.BLUE_ICE), () -> "Aborting the second descent did not retain fixed-Y 63");
+                assertTrue(level.getBlockState(initialSupport).isAir(), () -> "Aborting the second descent incorrectly reverted fixed-Y to the original row 64");
+                assertGhostClearsRiders(client, player, Blocks.BLUE_ICE);
+            });
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, 64);
+        }));
+    }
+
+    @TestCase
+    private static void testSurfUndoOverRealStoneDoesNotForceDescent(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            setBlock(singleplayerContext, AIRBORNE_SUPPORT, Blocks.STONE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.runOnClient(client -> {
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(AIRBORNE_SUPPORT).is(Blocks.BLUE_ICE), () -> "Surf did not overlay the real stone fixture");
+                rightClickBlock(client, AIRBORNE_SUPPORT);
+                assertTrue(client.level.getBlockState(AIRBORNE_SUPPORT).is(Blocks.STONE), () -> "Undo did not restore the real supporting stone");
+            });
+            context.waitTicks(20);
+            double standingFeet = context.computeOnClient(client -> Objects.requireNonNull(client.player).getBoundingBox().minY);
+            assertTrue(Math.abs(standingFeet - AIRBORNE_FEET_Y) < 1.0E-5, () -> "Restored real stone did not retain its support height");
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                player.setPos(0.5, AIRBORNE_FEET_Y + 1.05, 0.5);
+                player.setDeltaMovement(0, 0.1, 0);
+                player.setOnGround(false);
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(AIRBORNE_SUPPORT.above()).is(Blocks.BLUE_ICE),
+                    () -> "A blocked descent left surf pinned below a later upward jump");
+                assertGhostClearsRiders(client, player, Blocks.BLUE_ICE);
+            });
+            assertEquals(Blocks.STONE.defaultBlockState(), singleplayerContext.getServer().computeOnServer(_ ->
+                singleplayerContext.getConnection().getServerLevel().getBlockState(AIRBORNE_SUPPORT)),
+                () -> "Undo modified the original real supporting stone");
+        }));
+    }
+
+    @TestCase
+    private static void testCircleUndoBelowHigherPlayerStaysRemovedWhileIdle(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            BlockPos lowerSurface = AIRBORNE_SUPPORT.below(2);
+            setBlock(singleplayerContext, lowerSurface, Blocks.STONE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            runClientCommand(context, "cghostblock stop");
+            runClientCommand(context, "cghostblock circle 5 minecraft:gold_block");
+            context.runOnClient(client -> {
+                tickSurf(client);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(lowerSurface).is(Blocks.GOLD_BLOCK), () -> "Circle fixture was not placed below the higher player");
+                rightClickBlock(client, lowerSurface);
+                tickSurf(client);
+                assertTrue(client.level.getBlockState(lowerSurface).is(Blocks.STONE), () -> "A circle ghost immediately reappeared because the player was already above it");
+            });
+            context.waitTicks(20);
+            assertClientBlock(context, lowerSurface, Blocks.STONE);
+        }));
+    }
+
+    @TestCase
+    private static void testMissHitDoesNotUndoOwnedAirOrConsumeInput(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            BlockPos invisibleGhost = new BlockPos(2, AIRBORNE_FEET_Y + 1, 0);
+            BlockPos visibleGhost = new BlockPos(-2, AIRBORNE_FEET_Y + 1, 0);
+            setBlock(singleplayerContext, invisibleGhost, Blocks.STONE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                var level = Objects.requireNonNull(client.level);
+                player.connection.sendCommand("cghostblock set 2 81 0 minecraft:air");
+                player.connection.sendCommand("cghostblock set -2 81 0 minecraft:gold_block");
+                client.options.keyUse.setDown(true);
+                try {
+                    dispatchRightClick(client, BlockHitResult.miss(Vec3.atCenterOf(invisibleGhost), Direction.UP, invisibleGhost));
+                    assertTrue(level.getBlockState(invisibleGhost).isAir(), () -> "A MISS ray endpoint restored an invisible owned AIR block");
+                    dispatchRightClickBlock(client, visibleGhost);
+                    assertTrue(level.getBlockState(visibleGhost).isAir(), () -> "A MISS ray endpoint consumed the input before a real ghost hit");
+                } finally {
+                    client.options.keyUse.setDown(false);
+                    tickSurfStart(client);
+                }
+            });
+        }));
+    }
+
+    @TestCase
+    private static void testSurfFixedHeightRightClickDescendsAndKeepsNewRow(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            runClientCommand(context, "cghostblock surf 1 minecraft:blue_ice " + AIRBORNE_SUPPORT.getY());
+            context.runOnClient(client -> {
+                tickSurfStart(client);
+                rightClickBlock(client, AIRBORNE_SUPPORT);
+            });
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 1);
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                player.setPos(0.5, AIRBORNE_FEET_Y + 0.05, 0.5);
+                player.setDeltaMovement(0, 0.1, 0);
+                player.setOnGround(false);
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(AIRBORNE_SUPPORT).isAir(), () -> "Fixed-Y surf resumed its previous row after descending");
+                assertTrue(client.level.getBlockState(AIRBORNE_SUPPORT.below()).is(Blocks.BLUE_ICE), () -> "Fixed-Y surf lost its decremented row");
+            });
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 1);
+            context.runOnClient(client -> rightClickBlock(client, AIRBORNE_SUPPORT.below()));
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 2);
+        }));
+    }
+
+    @TestCase
+    private static void testSurfBoatDescentKeepsCatchFloorAndClearsRiders(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> context.runOnClient(client -> {
+            var player = Objects.requireNonNull(client.player);
+            var level = Objects.requireNonNull(client.level);
+            var originalPosition = player.position();
+            var boat = Objects.requireNonNull(EntityTypes.OAK_BOAT.create(level, EntitySpawnReason.COMMAND));
+            var secondRider = Objects.requireNonNull(EntityTypes.PIG.create(level, EntitySpawnReason.COMMAND));
+            boat.setId(2_000_000_003);
+            secondRider.setId(2_000_000_004);
+            try {
+                boat.setPos(0.5, AIRBORNE_FEET_Y, 0.5);
+                assertTrue(player.startRiding(boat, true, true), () -> "Player failed to mount the descending boat fixture");
+                assertTrue(secondRider.startRiding(boat, true, true), () -> "Second rider failed to mount the descending boat fixture");
+                boat.positionRider(player);
+                boat.positionRider(secondRider);
+                player.connection.sendCommand("cghostblock surf 1 minecraft:blue_ice");
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(level.getBlockState(AIRBORNE_SUPPORT).is(Blocks.BLUE_ICE), () -> "Boat fixture has no pre-click support: boat="
+                    + boat.getBoundingBox() + ", player=" + player.getBoundingBox() + ", second rider=" + secondRider.getBoundingBox());
+                rightClickBlock(client, AIRBORNE_SUPPORT);
+                assertTrue(level.getBlockState(AIRBORNE_SUPPORT).isAir(), () -> "Boat descent did not clear the old platform");
+                assertTrue(level.getBlockState(AIRBORNE_SUPPORT.below()).is(Blocks.BLUE_ICE), () -> "Boat descent did not create its catch floor: boat="
+                    + boat.getBoundingBox() + ", player=" + player.getBoundingBox() + ", second rider=" + secondRider.getBoundingBox());
+
+                boat.setPos(0.5, AIRBORNE_FEET_Y - 1, 0.5);
+                boat.setDeltaMovement(0, 0, 0);
+                boat.positionRider(player);
+                boat.positionRider(secondRider);
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(level.getBlockState(AIRBORNE_SUPPORT.below()).is(Blocks.BLUE_ICE), () -> "Completed boat descent deleted its own catch floor");
+                assertGhostClearsRiders(client, boat, Blocks.BLUE_ICE);
+
+                boat.setPos(0.5, AIRBORNE_FEET_Y + 0.05, 0.5);
+                boat.setDeltaMovement(0, 0.1, 0);
+                boat.setOnGround(false);
+                boat.positionRider(player);
+                boat.positionRider(secondRider);
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(level.getBlockState(AIRBORNE_SUPPORT).is(Blocks.BLUE_ICE), () -> "Boat descent prevented later upward height following");
+                assertGhostClearsRiders(client, boat, Blocks.BLUE_ICE);
+            } finally {
+                player.connection.sendCommand("cghostblock stop");
+                player.stopRiding();
+                secondRider.stopRiding();
+                player.setPos(originalPosition);
+            }
+        })));
+    }
+
+    @TestCase
+    private static void testSurfHeldRightClickConsumesOnlyOneStep(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            context.runOnClient(client -> {
+                var level = Objects.requireNonNull(client.level);
+                client.options.keyUse.setDown(true);
+                try {
+                    dispatchRightClickBlock(client, AIRBORNE_SUPPORT);
+                    tickSurfStart(client);
+                    tickSurf(client);
+                    assertTrue(level.getBlockState(AIRBORNE_SUPPORT.below()).is(Blocks.BLUE_ICE), () -> "First held click did not produce its lower support");
+                    dispatchRightClickBlock(client, AIRBORNE_SUPPORT.below());
+                    tickSurfStart(client);
+                    tickSurf(client);
+                    assertTrue(level.getBlockState(AIRBORNE_SUPPORT.below()).is(Blocks.BLUE_ICE), () -> "Holding right-click consumed a second descending step");
+                    assertTrue(level.getBlockState(AIRBORNE_SUPPORT.below(2)).isAir(), () -> "Holding right-click created another lower row");
+                } finally {
+                    client.options.keyUse.setDown(false);
+                    tickSurfStart(client);
+                }
+                rightClickBlock(client, AIRBORNE_SUPPORT.below());
+                assertTrue(level.getBlockState(AIRBORNE_SUPPORT.below()).isAir(), () -> "Releasing and pressing right-click did not allow a new step");
+                assertTrue(level.getBlockState(AIRBORNE_SUPPORT.below(2)).is(Blocks.BLUE_ICE), () -> "Fresh click did not create the second descending support");
+            });
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 2);
+        }));
+    }
+
+    @TestCase
+    private static void testManualGhostRightClickRestoresOriginalWithoutActiveSurf(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            // Keep a real floor while testing the input latch with no repeating ghost mode active.
+            setBlock(singleplayerContext, AIRBORNE_SUPPORT, Blocks.STONE);
+            BlockPos originalStone = new BlockPos(2, AIRBORNE_FEET_Y + 1, 0);
+            setBlock(singleplayerContext, originalStone, Blocks.STONE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            runClientCommand(context, "cghostblock stop");
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                var level = Objects.requireNonNull(client.level);
+                player.connection.sendCommand("cghostblock set 2 81 0 minecraft:blue_ice");
+                assertTrue(level.getBlockState(originalStone).is(Blocks.BLUE_ICE), () -> "Manual ghost fixture was not placed");
+                rightClickBlock(client, originalStone);
+                assertTrue(level.getBlockState(originalStone).is(Blocks.STONE), () -> "Manual ghost undo did not restore the original stone");
+
+                BlockPos first = new BlockPos(-2, AIRBORNE_FEET_Y + 2, 0);
+                BlockPos second = first.east();
+                player.connection.sendCommand("cghostblock fill -2 82 0 -1 82 0 minecraft:gold_block");
+                rightClickBlock(client, first);
+                assertTrue(level.getBlockState(first).isAir(), () -> "Filled ghost block did not undo to air");
+                assertTrue(level.getBlockState(second).is(Blocks.GOLD_BLOCK), () -> "Undo removed another filled ghost block");
+                rightClickBlock(client, second);
+                assertTrue(level.getBlockState(second).isAir(), () -> "Input release did not reset the latch while no repeating mode was active");
+            });
+            assertEquals(Blocks.STONE.defaultBlockState(), singleplayerContext.getServer().computeOnServer(_ ->
+                singleplayerContext.getConnection().getServerLevel().getBlockState(originalStone)),
+                () -> "Ghost undo modified the real server stone");
+        }));
+    }
+
+    @TestCase
+    private static void testAuthoritativeSameStateUpdateRemovesGhostUndoOwnership(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            BlockPos target = new BlockPos(2, AIRBORNE_FEET_Y + 2, 0);
+            runClientCommand(context, "cghostblock set 2 82 0 minecraft:blue_ice");
+            assertClientBlock(context, target, Blocks.BLUE_ICE);
+            // Server AIR -> BLUE_ICE arrives while the client already displays the identical ghost state.
+            setBlock(singleplayerContext, target, Blocks.BLUE_ICE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.runOnClient(client -> rightClickBlock(client, target));
+            assertClientBlock(context, target, Blocks.BLUE_ICE);
+            assertEquals(Blocks.BLUE_ICE.defaultBlockState(), singleplayerContext.getServer().computeOnServer(_ ->
+                singleplayerContext.getConnection().getServerLevel().getBlockState(target)),
+                () -> "Right-click modified an authoritative real blue-ice block");
+        }));
+    }
+
+    @TestCase
+    private static void testSurfCanJumpBackAboveARightClickDescent(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            context.runOnClient(client -> rightClickBlock(client, AIRBORNE_SUPPORT));
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 1);
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                player.setPos(0.5, AIRBORNE_FEET_Y + 0.05, 0.5);
+                player.setDeltaMovement(0, 0.1, 0);
+                player.setOnGround(false);
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(AIRBORNE_SUPPORT).is(Blocks.BLUE_ICE),
+                    () -> "A completed descent permanently suppressed a row needed by a later upward jump");
+                assertGhostClearsRiders(client, player, Blocks.BLUE_ICE);
+            });
+            context.waitTicks(20);
+            assertAirborneSurfStable(context);
+        }));
+    }
+
+    @TestCase
+    private static void testSurfRightClickDescendsTwoLevels(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            context.runOnClient(client -> {
+                rightClickBlock(client, AIRBORNE_SUPPORT);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(AIRBORNE_SUPPORT).isAir(), () -> "Right-click did not remove the owned ghost support");
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(client.level.getBlockState(AIRBORNE_SUPPORT).isAir(), () -> "Surf immediately refilled the clicked support");
+                assertTrue(client.level.getBlockState(AIRBORNE_SUPPORT.below()).is(Blocks.BLUE_ICE), () -> "Surf did not create the next lower platform before physics");
+            });
+
+            // A real update to the old row must not reactivate the removed ghost cell.
+            setBlock(singleplayerContext, AIRBORNE_SUPPORT, Blocks.STONE);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            setBlock(singleplayerContext, AIRBORNE_SUPPORT, Blocks.AIR);
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 1);
+            assertClientBlock(context, AIRBORNE_SUPPORT, Blocks.AIR);
+
+            context.runOnClient(client -> {
+                rightClickBlock(client, AIRBORNE_SUPPORT.below());
+                tickSurfStart(client);
+                tickSurf(client);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(AIRBORNE_SUPPORT.below()).isAir(), () -> "Second right-click support was refilled");
+                assertTrue(client.level.getBlockState(AIRBORNE_SUPPORT.below(2)).is(Blocks.BLUE_ICE), () -> "Second right-click did not make a further descending step");
+            });
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 2);
+            assertClientBlock(context, AIRBORNE_SUPPORT, Blocks.AIR);
+            assertClientBlock(context, AIRBORNE_SUPPORT.below(), Blocks.AIR);
+        }));
+    }
+
+    @TestCase
+    private static void testSurfRightClickClearsWideCornerForDescent(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            context.runOnClient(client -> {
+                var player = Objects.requireNonNull(client.player);
+                player.setPos(1.0, AIRBORNE_FEET_Y, 1.0);
+                player.setDeltaMovement(0, 0, 0);
+                player.connection.sendCommand("cghostblock surf 3 minecraft:blue_ice");
+                tickSurfStart(client);
+                tickSurf(client);
+                rightClickBlock(client, AIRBORNE_SUPPORT);
+                tickSurfStart(client);
+                tickSurf(client);
+                var descentCorridor = player.getBoundingBox().move(0, -1, 0).deflate(1.0E-7);
+                var level = Objects.requireNonNull(client.level);
+                for (BlockPos pos : BlockPos.betweenClosed(new BlockPos(-1, AIRBORNE_FEET_Y - 1, -1), new BlockPos(2, AIRBORNE_FEET_Y - 1, 2))) {
+                    if (!level.getBlockState(pos).is(Blocks.BLUE_ICE)) {
+                        continue;
+                    }
+                    for (var box : level.getBlockState(pos).getCollisionShape(level, pos).toAabbs()) {
+                        assertTrue(!box.move(pos).intersects(descentCorridor), () -> "An adjacent ghost block still blocks descent at a wide-platform corner");
+                    }
+                }
+            });
+            context.waitTicks(20);
+            assertDescendedSurfStable(context, AIRBORNE_FEET_Y - 1);
+            assertClientBlock(context, AIRBORNE_SUPPORT, Blocks.AIR);
+        }));
+    }
+
+    @TestCase
+    private static void testSurfRightClickPreservesRealBlockInteraction(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> {
+            BlockPos realBase = AIRBORNE_SUPPORT.east(2);
+            BlockPos lever = realBase.above();
+            setBlock(singleplayerContext, realBase, Blocks.STONE);
+            setBlock(singleplayerContext, lever, Blocks.LEVER.defaultBlockState().setValue(BlockStateProperties.ATTACH_FACE, AttachFace.FLOOR));
+            singleplayerContext.getConnection().waitForClientboundPackets();
+            context.runOnClient(client -> {
+                rightClickBlock(client, realBase);
+                assertTrue(Objects.requireNonNull(client.level).getBlockState(realBase).is(Blocks.STONE), () -> "Right-click deleted an unowned real block");
+                rightClickBlock(client, lever);
+            });
+            singleplayerContext.getConnection().waitForServerboundPackets();
+            boolean powered = singleplayerContext.getServer().computeOnServer(_ -> {
+                BlockState state = singleplayerContext.getConnection().getServerLevel().getBlockState(lever);
+                return state.is(Blocks.LEVER) && state.getValue(BlockStateProperties.POWERED);
+            });
+            assertTrue(powered, () -> "Normal right-click interaction did not reach the real lever on the server");
+            assertClientBlock(context, realBase, Blocks.STONE);
+            assertAirborneSurfStable(context);
+        }));
+    }
+
+    @TestCase
+    private static void testSurfRightClickSuppressionClearsOnRestartAndWorldUnload(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
+        runTest(context, singleplayerContext, () -> withAirborneSurf(context, singleplayerContext, () -> context.runOnClient(client -> {
+            var player = Objects.requireNonNull(client.player);
+            var level = Objects.requireNonNull(client.level);
+            rightClickBlock(client, AIRBORNE_SUPPORT);
+            tickSurfStart(client);
+            assertTrue(level.getBlockState(AIRBORNE_SUPPORT).isAir(), () -> "Right-click did not establish a removed cell");
+            player.connection.sendCommand("cghostblock stop");
+            player.connection.sendCommand("cghostblock surf 1 minecraft:blue_ice");
+            tickSurfStart(client);
+            assertTrue(level.getBlockState(AIRBORNE_SUPPORT).is(Blocks.BLUE_ICE), () -> "Stopped surf retained a deleted-cell suppression on restart");
+
+            rightClickBlock(client, AIRBORNE_SUPPORT);
+            tickSurfStart(client);
+            assertTrue(level.getBlockState(AIRBORNE_SUPPORT).isAir(), () -> "Second right-click did not establish a removed cell");
+            // This is the same production lifecycle callback used during an actual dimension change.
+            ClientLevelEvents.UNLOAD_LEVEL.invoker().onUnloadLevel(false);
+            player.connection.sendCommand("cghostblock surf 1 minecraft:blue_ice");
+            tickSurfStart(client);
+            assertTrue(level.getBlockState(AIRBORNE_SUPPORT).is(Blocks.BLUE_ICE), () -> "World unload retained a deleted-cell suppression");
+        })));
+    }
 
     @TestCase
     private static void testSurfIdleAboveAirFor120PhysicsTicks(ClientGameTestContext context, TestSingleplayerContext singleplayerContext) {
@@ -483,6 +907,40 @@ final class CustomCommandTests {
         ClientTickEvents.START_CLIENT_TICK.invoker().onStartTick(client);
     }
 
+    private static void rightClickBlock(Minecraft client, BlockPos pos) {
+        rightClick(client, new BlockHitResult(Vec3.atCenterOf(pos).add(0, 0.5, 0), Direction.UP, pos, false));
+    }
+
+    private static void rightClick(Minecraft client, HitResult hit) {
+        client.options.keyUse.setDown(true);
+        try {
+            dispatchRightClick(client, hit);
+        } finally {
+            client.options.keyUse.setDown(false);
+            // A fresh click requires the same release/reset that the production START callback observes.
+            tickSurfStart(client);
+        }
+    }
+
+    private static void dispatchRightClickBlock(Minecraft client, BlockPos pos) {
+        dispatchRightClick(client, new BlockHitResult(Vec3.atCenterOf(pos).add(0, 0.5, 0), Direction.UP, pos, false));
+    }
+
+    private static void dispatchRightClick(Minecraft client, HitResult hit) {
+        var previousHit = client.hitResult;
+        client.hitResult = hit;
+        try {
+            // Exercise the real input dispatch, including the ghost interception and normal vanilla fallback.
+            var method = Minecraft.class.getDeclaredMethod("startUseItem");
+            method.setAccessible(true);
+            method.invoke(client);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Cannot dispatch a right-click through Minecraft", e);
+        } finally {
+            client.hitResult = previousHit;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static Queue<Particle> pendingParticles(ParticleEngine engine) {
         try {
@@ -510,7 +968,14 @@ final class CustomCommandTests {
             for (var shapeBox : state.getCollisionShape(level, pos).toAabbs()) {
                 var collision = shapeBox.move(pos.getX(), pos.getY(), pos.getZ());
                 for (Entity rider : riders) {
-                    assertTrue(!collision.intersects(rider.getBoundingBox().deflate(1.0E-7)),
+                    var body = rider.getBoundingBox();
+                    // Normal boat seats place the rider's feet below the hull. The hull is the physical support plane.
+                    double guardedMinY = rider == root ? body.minY : Math.min(body.maxY, Math.max(body.minY, root.getBoundingBox().minY));
+                    if (guardedMinY >= body.maxY - 1.0E-7) {
+                        continue;
+                    }
+                    var guardedBody = new AABB(body.minX, guardedMinY, body.minZ, body.maxX, body.maxY, body.maxZ).deflate(1.0E-7);
+                    assertTrue(!collision.intersects(guardedBody),
                         () -> "Surf collision intersects " + rider.getType() + " at " + pos);
                 }
             }
@@ -528,6 +993,13 @@ final class CustomCommandTests {
         context.runOnClient(client -> assertGhostClearsRiders(client, Objects.requireNonNull(client.player), Blocks.BLUE_ICE));
     }
 
+    private static void assertDescendedSurfStable(ClientGameTestContext context, int feetY) {
+        double actualFeet = context.computeOnClient(client -> Objects.requireNonNull(client.player).getBoundingBox().minY);
+        assertTrue(Math.abs(actualFeet - feetY) < 1.0E-5, () -> "Right-click descent did not settle at " + feetY + ": " + actualFeet);
+        assertClientBlock(context, new BlockPos(0, feetY - 1, 0), Blocks.BLUE_ICE);
+        context.runOnClient(client -> assertGhostClearsRiders(client, Objects.requireNonNull(client.player), Blocks.BLUE_ICE));
+    }
+
     private static void assertAirborneSlabStable(ClientGameTestContext context) {
         double feet = context.computeOnClient(client -> Objects.requireNonNull(client.player).getBoundingBox().minY);
         assertTrue(Math.abs(feet - (AIRBORNE_FEET_Y - 0.5)) < 1.0E-5,
@@ -538,26 +1010,30 @@ final class CustomCommandTests {
     }
 
     private static void withAirborneSurf(ClientGameTestContext context, TestSingleplayerContext singleplayerContext, Runnable action) {
+        withSurfAtHeight(context, singleplayerContext, AIRBORNE_FEET_Y, action);
+    }
+
+    private static void withSurfAtHeight(ClientGameTestContext context, TestSingleplayerContext singleplayerContext, int feetY, Runnable action) {
         Map<BlockPos, BlockState> original = singleplayerContext.getServer().computeOnServer(_ -> {
             Map<BlockPos, BlockState> states = new HashMap<>();
-            for (BlockPos pos : BlockPos.betweenClosed(new BlockPos(-2, AIRBORNE_FEET_Y - 3, -2), new BlockPos(2, AIRBORNE_FEET_Y + 4, 2))) {
+            for (BlockPos pos : BlockPos.betweenClosed(new BlockPos(-2, feetY - 3, -2), new BlockPos(2, feetY + 4, 2))) {
                 states.put(pos.immutable(), singleplayerContext.getConnection().getServerLevel().getBlockState(pos));
             }
             return states;
         });
-        teleport(singleplayerContext, new Vec3(0.5, AIRBORNE_FEET_Y, 0.5));
+        teleport(singleplayerContext, new Vec3(0.5, feetY, 0.5));
         singleplayerContext.getConnection().waitForClientboundPackets();
         try {
             context.runOnClient(client -> {
                 var player = Objects.requireNonNull(client.player);
-                player.setPos(0.5, AIRBORNE_FEET_Y, 0.5);
+                player.setPos(0.5, feetY, 0.5);
                 player.setDeltaMovement(0, 0, 0);
                 player.setOnGround(true);
                 player.connection.sendCommand("cghostblock surf 1 minecraft:blue_ice");
                 tickSurfStart(client);
                 tickSurf(client);
             });
-            assertAirborneSurfStable(context);
+            assertDescendedSurfStable(context, feetY);
             action.run();
         } finally {
             runClientCommand(context, "cghostblock stop");

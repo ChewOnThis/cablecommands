@@ -1,6 +1,7 @@
 package net.earthcomputer.clientcommands.mixin.commands.snap;
 
 import net.earthcomputer.clientcommands.command.ClientCommandHelper;
+import net.earthcomputer.clientcommands.command.GhostBlockCommand;
 import net.earthcomputer.clientcommands.command.SnapCommand;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -33,6 +34,9 @@ public class MinecraftMixin {
 
     @Inject(method = "handleKeybinds", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;startUseItem()V", ordinal = 0), cancellable = true)
     private void clickToTeleport(CallbackInfo ci) {
+        if (GhostBlockCommand.isGhostBlockInteraction()) {
+            return;
+        }
         if (!SnapCommand.clickToTeleport) {
             return;
         }

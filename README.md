@@ -40,6 +40,8 @@ Surf refreshes support before and after movement physics. Small settling movemen
 
 Server block corrections and chunk refreshes immediately restore the active surf footprint after their updates finish, so a client-only platform does not disappear between movement ticks.
 
+Right-click a ghost block to remove its overlay and restore the original block. Right-clicking your surf support opens space below your feet and creates the next platform one block lower, allowing normal falling physics to move you down. Each fresh click makes one step; holding the button does not repeatedly descend. Wide platforms clear the neighboring ghost support under you and your mount, too. After landing, jumping can raise surf again. With a fixed Y level, each descending step lowers that level by one. Real blocks and their normal right-click interactions remain unchanged.
+
 Circle mode replaces only exposed terrain, including terrain below non-colliding plants and torches. It preserves partial shapes, transparent structures, fluids, and block entities. Category and collision checks cover newer and modded stairs, slabs, doors, trapdoors, fences, gates, walls, panes, crops, and plants without maintaining a list of individual variants.
 
 ### Particle trails
